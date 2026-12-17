@@ -5,6 +5,9 @@ Analizira PDF i razvrstava stranice: kopirka (A4/A3) vs ploter (A2/A1/A0/nestand
 
 import json
 import os
+import subprocess
+import sys
+import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
@@ -40,6 +43,79 @@ KOPIRKA_FORMATS = {'A4', 'A3'}
 # skripte (kolege pokreću alat sa sharea, a testne grane iz zasebnih kopija)
 CONFIG_PATH = os.path.join(os.environ.get('LOCALAPPDATA') or str(Path.home()),
                            'EE-Alati', 'printorganizer_config.json')
+
+
+# ---------------------------------------------------------------------------
+# Print dijalog (Foxit) – samo Windows
+# ---------------------------------------------------------------------------
+
+FOXIT_EXES = ('FoxitPDFReader.exe', 'FoxitReader.exe', 'FoxitPDFEditor.exe',
+              'FoxitPhantomPDF.exe')
+
+
+def find_foxit():
+    """Putanja do instaliranog Foxita (Reader ili Editor) ili None."""
+    if sys.platform != 'win32':
+        return None
+    import winreg
+    # 1) Registry „App Paths” – tu se Foxit sam registrira pri instalaciji
+    for exe in FOXIT_EXES:
+        key_path = rf'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}'
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(hive, key_path) as k:
+                    val = winreg.QueryValue(k, None).strip('"')
+                if val and os.path.isfile(val):
+                    return val
+            except OSError:
+                pass
+    # 2) Uobičajene mape instalacije
+    roots = [os.environ.get(v) for v in ('ProgramFiles', 'ProgramFiles(x86)')]
+    subdirs = (r'Foxit Software\Foxit PDF Reader', r'Foxit Software\Foxit Reader',
+               r'Foxit Software\Foxit PDF Editor', r'Foxit Software\Foxit PhantomPDF')
+    for root in filter(None, roots):
+        for sub in subdirs:
+            for exe in FOXIT_EXES:
+                cand = os.path.join(root, sub, exe)
+                if os.path.isfile(cand):
+                    return cand
+    return None
+
+
+def find_window_for(pdf_path):
+    """hwnd vidljivog prozora čiji naslov sadrži naziv PDF-a (ili None)."""
+    import win32gui
+    name = Path(pdf_path).name.lower()
+    stem = Path(pdf_path).stem.lower()
+    found = []
+
+    def _cb(hwnd, _):
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        title = win32gui.GetWindowText(hwnd).lower()
+        if not title or 'print organizer' in title:
+            return True
+        if name in title or stem in title:
+            found.append(hwnd)
+        return True
+
+    win32gui.EnumWindows(_cb, None)
+    return found[0] if found else None
+
+
+def send_ctrl_p(hwnd):
+    """Dovedi prozor u prvi plan i pošalji Ctrl+P."""
+    import win32con
+    import win32gui
+    import win32com.client
+    shell = win32com.client.Dispatch('WScript.Shell')
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    # Windows ne da drugom procesu preuzeti fokus – „Alt” to otključa
+    shell.SendKeys('%')
+    win32gui.SetForegroundWindow(hwnd)
+    time.sleep(0.2)
+    shell.SendKeys('^p')
 
 
 def load_config():
@@ -251,10 +327,12 @@ class PrintOrganizerApp(tk.Tk):
         self._button(file_row, 'Odaberi PDF', self._browse).grid(row=0, column=1)
         self._button(file_row, 'Analiziraj', self._analyze, primary=True
                      ).grid(row=0, column=2, padx=(8, 0))
+        self._button(file_row, '🖨 Print…', lambda: self._print_dialog(None)
+                     ).grid(row=0, column=3, padx=(8, 0))
 
         self._default_dir_var = tk.StringVar()
         dir_row = tk.Frame(file_row, bg=BG)
-        dir_row.grid(row=1, column=0, columnspan=3, sticky='ew', pady=(8, 0))
+        dir_row.grid(row=1, column=0, columnspan=4, sticky='ew', pady=(8, 0))
         tk.Label(dir_row, textvariable=self._default_dir_var, font=(FONT, 8),
                  bg=BG, fg=MUTED, anchor='w').pack(side='left', fill='x', expand=True)
         for text, cmd in (('Ukloni', self._clear_default_dir),
@@ -270,7 +348,7 @@ class PrintOrganizerApp(tk.Tk):
             anchor='w', padx=10, pady=6,
             text='⚠  Odabran je novi PDF – prikazani podaci su od prethodne '
                  'datoteke. Pritisni Analiziraj.')
-        self._stale_label.grid(row=2, column=0, columnspan=3, sticky='ew', pady=(8, 0))
+        self._stale_label.grid(row=2, column=0, columnspan=4, sticky='ew', pady=(8, 0))
         self._stale_label.grid_remove()
 
         self._rule()
@@ -293,7 +371,7 @@ class PrintOrganizerApp(tk.Tk):
         ranges.columnconfigure(1, weight=1)
 
         self._label(ranges, 'RASPONI ZA ISPIS', size=8, bold=True, fg=MUTED
-                    ).grid(row=0, column=0, columnspan=3, sticky='w', pady=(0, 8))
+                    ).grid(row=0, column=0, columnspan=4, sticky='w', pady=(0, 8))
 
         self._kopirka_range_var = tk.StringVar(value='–')
         self._ploter_range_var = tk.StringVar(value='–')
@@ -375,6 +453,8 @@ class PrintOrganizerApp(tk.Tk):
 
         self._button(parent, 'Kopiraj', lambda v=var: self._copy_to_clipboard(v.get())
                      ).grid(row=row, column=2, padx=(10, 0), pady=4)
+        self._button(parent, 'Ispiši…', lambda v=var: self._print_dialog(v.get())
+                     ).grid(row=row, column=3, padx=(8, 0), pady=4)
 
     def _apply_style(self):
         style = ttk.Style()
@@ -533,6 +613,79 @@ class PrintOrganizerApp(tk.Tk):
                 'Kopirka' if is_kopirka else 'Ploter',
                 count if grouped else '', bar,
             ))
+
+    # ------------------------------------------------------------------
+    # Print dijalog
+    # ------------------------------------------------------------------
+    def _print_dialog(self, page_range):
+        """Otvori PDF u Foxitu i odmah njegov print dijalog (Ctrl+P).
+
+        page_range: raspon stranica (kopira se u međuspremnik pa ga u polje
+        „Pages” samo zalijepiš s Ctrl+V) ili None za cijeli dokument.
+        """
+        path = self._pdf_path.get().strip().strip('"')
+        if not path or not os.path.isfile(path):
+            messagebox.showwarning('Nema datoteke', 'Odaberi postojeću PDF datoteku.')
+            return
+        if page_range is not None and (not page_range or page_range == '–'):
+            messagebox.showinfo('Nema stranica',
+                                'Za ovu skupinu nema stranica – prvo pritisni Analiziraj.')
+            return
+        if sys.platform != 'win32':
+            messagebox.showerror('Nije podržano', 'Print dijalog radi samo na Windowsima.')
+            return
+
+        if page_range:
+            self.clipboard_clear()
+            self.clipboard_append(page_range)
+
+        foxit = find_foxit()
+        try:
+            if foxit:
+                subprocess.Popen([foxit, os.path.normpath(path)])
+            else:
+                os.startfile(path)   # zadani PDF preglednik
+        except Exception as e:
+            messagebox.showerror('Greška', f'PDF se ne može otvoriti:\n{e}')
+            return
+
+        viewer = 'Foxit' if foxit else 'zadani PDF preglednik (Foxit nije pronađen)'
+        self._status_var.set(f'Otvaram {viewer}…')
+        self._print_wait_started = time.monotonic()
+        self.after(500, lambda: self._wait_and_print(path, page_range))
+
+    def _wait_and_print(self, path, page_range, seen=None):
+        """Čeka (bez blokiranja GUI-ja) da se pojavi prozor s PDF-om pa šalje Ctrl+P."""
+        try:
+            hwnd = find_window_for(path)
+        except ImportError:
+            self._status_var.set('Nedostaje pywin32 – print dijalog otvori ručno (Ctrl+P).')
+            return
+
+        if hwnd is None:
+            if time.monotonic() - self._print_wait_started > 20:
+                self._status_var.set('Preglednik se nije pojavio na vrijeme – '
+                                     'pritisni Ctrl+P ručno.')
+                return
+            self.after(300, lambda: self._wait_and_print(path, page_range))
+            return
+
+        # Prozor je tu – pričekaj trenutak da se dokument učita, onda Ctrl+P
+        if seen is None:
+            self.after(800, lambda: self._wait_and_print(path, page_range, seen=hwnd))
+            return
+
+        try:
+            send_ctrl_p(hwnd)
+        except Exception as e:
+            self._status_var.set(f'Ctrl+P nije poslan ({e}) – pritisni ga ručno.')
+            return
+
+        if page_range:
+            self._status_var.set(f'Raspon {page_range} je u međuspremniku – u print '
+                                 f'dijalogu odaberi „Pages” i zalijepi (Ctrl+V).')
+        else:
+            self._status_var.set('Print dijalog otvoren.')
 
     def _copy_to_clipboard(self, text):
         if text and text != '–':
