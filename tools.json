@@ -124,7 +124,7 @@
     {
       "ime": "Print Organizer",
       "skripta": "PrintOrganizer.py",
-      "verzija": "1.2",
+      "verzija": "1.3",
       "kategorija": "PDF / Ispis",
       "ikona": "🖨️",
       "opis": "Razvrstaj PDF stranice: kopirka (A4/A3) vs ploter (A2+)",

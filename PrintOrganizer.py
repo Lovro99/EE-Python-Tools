@@ -82,8 +82,14 @@ def find_foxit():
     return None
 
 
+def _window_pid(hwnd):
+    import win32process
+    return win32process.GetWindowThreadProcessId(hwnd)[1]
+
+
 def find_window_for(pdf_path):
-    """hwnd vidljivog prozora čiji naslov sadrži naziv PDF-a (ili None)."""
+    """Glavni prozor preglednika s PDF-om: vidljiv prozor čiji naslov sadrži
+    naziv datoteke (najveći, ako ih ima više) ili None."""
     import win32gui
     name = Path(pdf_path).name.lower()
     stem = Path(pdf_path).stem.lower()
@@ -96,26 +102,84 @@ def find_window_for(pdf_path):
         if not title or 'print organizer' in title:
             return True
         if name in title or stem in title:
-            found.append(hwnd)
+            l, t, r, b = win32gui.GetWindowRect(hwnd)
+            found.append(((r - l) * (b - t), hwnd))
         return True
 
     win32gui.EnumWindows(_cb, None)
-    return found[0] if found else None
+    return max(found)[1] if found else None
 
 
-def send_ctrl_p(hwnd):
-    """Dovedi prozor u prvi plan i pošalji Ctrl+P."""
+def visible_windows_of(pid):
+    """Skup vidljivih top-level prozora zadanog procesa."""
+    import win32gui
+    wins = set()
+
+    def _cb(hwnd, _):
+        if win32gui.IsWindowVisible(hwnd) and _window_pid(hwnd) == pid:
+            wins.add(hwnd)
+        return True
+
+    win32gui.EnumWindows(_cb, None)
+    return wins
+
+
+def focus_window(hwnd):
+    """Dovedi prozor u prvi plan bez slanja Alta (Alt u Foxitu pali oznake
+    tipki na ribbonu pa Ctrl+P propadne). Vraća True ako je prozor u fokusu."""
+    import win32api
     import win32con
     import win32gui
-    import win32com.client
-    shell = win32com.client.Dispatch('WScript.Shell')
+    import win32process
     if win32gui.IsIconic(hwnd):
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-    # Windows ne da drugom procesu preuzeti fokus – „Alt” to otključa
-    shell.SendKeys('%')
-    win32gui.SetForegroundWindow(hwnd)
-    time.sleep(0.2)
-    shell.SendKeys('^p')
+    fg = win32gui.GetForegroundWindow()
+    if fg and _window_pid(fg) == _window_pid(hwnd):
+        return True
+    cur_tid = win32api.GetCurrentThreadId()
+    fg_tid = win32process.GetWindowThreadProcessId(fg)[0] if fg else 0
+    attached = False
+    try:
+        if fg_tid and fg_tid != cur_tid:
+            win32process.AttachThreadInput(cur_tid, fg_tid, True)
+            attached = True
+        win32gui.BringWindowToTop(hwnd)
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    finally:
+        if attached:
+            try:
+                win32process.AttachThreadInput(cur_tid, fg_tid, False)
+            except Exception:
+                pass
+    fg = win32gui.GetForegroundWindow()
+    return bool(fg) and _window_pid(fg) == _window_pid(hwnd)
+
+
+def press_ctrl_p():
+    """Pošalji Ctrl+P prozoru u fokusu (simulirani pritisak tipki)."""
+    import win32api
+    import win32con
+    # za svaki slučaj otpusti Alt/Shift ako su „zapeli”
+    for vk in (win32con.VK_MENU, win32con.VK_SHIFT):
+        win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
+    win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
+    win32api.keybd_event(ord('P'), 0, 0, 0)
+    time.sleep(0.05)
+    win32api.keybd_event(ord('P'), 0, win32con.KEYEVENTF_KEYUP, 0)
+    win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
+
+
+def print_dialog_open(main_hwnd, before):
+    """Je li se otvorio (modalni) print dijalog: glavni prozor je onemogućen
+    ili je proces dobio novi vidljivi prozor."""
+    import win32gui
+    if not win32gui.IsWindow(main_hwnd):
+        return False
+    if not win32gui.IsWindowEnabled(main_hwnd):
+        return True
+    return bool(visible_windows_of(_window_pid(main_hwnd)) - before)
 
 
 def load_config():
@@ -654,8 +718,12 @@ class PrintOrganizerApp(tk.Tk):
         self._print_wait_started = time.monotonic()
         self.after(500, lambda: self._wait_and_print(path, page_range))
 
-    def _wait_and_print(self, path, page_range, seen=None):
-        """Čeka (bez blokiranja GUI-ja) da se pojavi prozor s PDF-om pa šalje Ctrl+P."""
+    PRINT_TRIES = 6          # koliko puta pokušati Ctrl+P
+    PRINT_RETRY_MS = 1500    # razmak između pokušaja
+    PRINT_LOAD_MS = 1200     # čekanje nakon pojave prozora (učitavanje PDF-a)
+
+    def _wait_and_print(self, path, page_range):
+        """Čeka (bez blokiranja GUI-ja) da se pojavi prozor s PDF-om."""
         try:
             hwnd = find_window_for(path)
         except ImportError:
@@ -663,29 +731,48 @@ class PrintOrganizerApp(tk.Tk):
             return
 
         if hwnd is None:
-            if time.monotonic() - self._print_wait_started > 20:
+            if time.monotonic() - self._print_wait_started > 30:
                 self._status_var.set('Preglednik se nije pojavio na vrijeme – '
                                      'pritisni Ctrl+P ručno.')
                 return
             self.after(300, lambda: self._wait_and_print(path, page_range))
             return
 
-        # Prozor je tu – pričekaj trenutak da se dokument učita, onda Ctrl+P
-        if seen is None:
-            self.after(800, lambda: self._wait_and_print(path, page_range, seen=hwnd))
+        self.after(self.PRINT_LOAD_MS,
+                   lambda: self._try_ctrl_p(path, page_range, 1))
+
+    def _try_ctrl_p(self, path, page_range, attempt):
+        """Fokusiraj preglednik, pošalji Ctrl+P i provjeri je li se dijalog
+        otvorio; ako nije (dokument se još učitava), pokušaj ponovno."""
+        hwnd = find_window_for(path)
+        if hwnd is None:
+            self._status_var.set('Prozor preglednika je nestao – pritisni Ctrl+P ručno.')
             return
+        before = visible_windows_of(_window_pid(hwnd))
 
         try:
-            send_ctrl_p(hwnd)
+            if not print_dialog_open(hwnd, set(before) | {hwnd}) and focus_window(hwnd):
+                press_ctrl_p()
         except Exception as e:
             self._status_var.set(f'Ctrl+P nije poslan ({e}) – pritisni ga ručno.')
             return
 
-        if page_range:
-            self._status_var.set(f'Raspon {page_range} je u međuspremniku – u print '
-                                 f'dijalogu odaberi „Pages” i zalijepi (Ctrl+V).')
-        else:
-            self._status_var.set('Print dijalog otvoren.')
+        def _check():
+            if print_dialog_open(hwnd, before):
+                if page_range:
+                    self._status_var.set(
+                        f'Raspon {page_range} je u međuspremniku – u print '
+                        f'dijalogu odaberi „Pages” i zalijepi (Ctrl+V).')
+                else:
+                    self._status_var.set('Print dijalog otvoren.')
+            elif attempt < self.PRINT_TRIES:
+                self._status_var.set(f'Otvaram print dijalog… (pokušaj {attempt + 1})')
+                self._try_ctrl_p(path, page_range, attempt + 1)
+            else:
+                self._status_var.set('Print dijalog se nije otvorio – pritisni '
+                                     'Ctrl+P ručno u pregledniku.')
+
+        self.after(self.PRINT_RETRY_MS, _check)
 
     def _copy_to_clipboard(self, text):
         if text and text != '–':
