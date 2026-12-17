@@ -14,6 +14,8 @@ Dva nacina rada (odabire se sam):
              kad ima novih promjena (azurira se tek kad kliknes "Azuriraj");
              izbornik "Verzija" pokrece alate s bilo koje grane (testna
              kopija u .grane/), npr. da isprobas promjenu prije merge-a.
+             Gumb "Pocisti grane" brise LOKALNE grane koje su mergane i vise
+             nisu na GitHubu (+ njihove testne kopije); GitHub ne dira.
   STABILNO - launcher je na network shareu (deploy.ps1): kolege vide samo
              objavljenu verziju, info o njoj cita se iz VERSION.json.
 
@@ -289,6 +291,11 @@ class LauncherApp:
                 dno, text="Objavi kolegama", font=("Segoe UI", 9),
                 command=self._objavi_kolegama, padx=10,
             ).pack(side="right", padx=(0, 6))
+            self.btn_pocisti = tk.Button(
+                dno, text="🧹  Počisti grane", font=("Segoe UI", 9),
+                command=self._pocisti_grane, padx=10,
+            )
+            self.btn_pocisti.pack(side="right", padx=(0, 6))
 
         lijevo = tk.Frame(dno)
         lijevo.pack(side="left", fill="x", expand=True)
@@ -483,6 +490,7 @@ class LauncherApp:
         self.btn_azuriraj.config(state="disabled")
         if self.razvoj:
             self.grana_cb.config(state="disabled")
+            self.btn_pocisti.config(state="disabled")
         self.status_var.set(poruka)
         return True
 
@@ -491,6 +499,7 @@ class LauncherApp:
         self.btn_azuriraj.config(state="normal")
         if self.razvoj:
             self.grana_cb.config(state="readonly")
+            self.btn_pocisti.config(state="normal")
         if poruka is not None:
             self.status_var.set(poruka)
 
@@ -737,6 +746,79 @@ class LauncherApp:
                 messagebox.showerror("Instalacija paketa", poruka or "Nepoznata greška")
 
         self._u_pozadini(lambda: lg.instaliraj_pakete(python, req), gotovo)
+
+    # -- ciscenje starih grana (samo lokalno) ----------------------------------------
+    def _pocisti_grane(self):
+        """Obrise LOKALNE grane koje su mergane i vise nisu na GitHubu, te
+        testne kopije (.grane/) obrisanih grana. Na GitHubu ne brise nista."""
+        if not self._zauzmi("Tražim stare grane…"):
+            return
+        glavna = self.glavna or "master"
+        test = self.test_grana
+
+        def gotovo(r, greska):
+            if greska:
+                self._oslobodi("Čišćenje grana nije uspjelo.")
+                messagebox.showerror("Počisti grane", str(greska))
+                return
+            self._oslobodi("")
+            self._potvrdi_ciscenje(r, glavna, test)
+
+        self._u_pozadini(lambda: lg.grane_za_ciscenje(SCRIPT_DIR, glavna, test), gotovo)
+
+    def _potvrdi_ciscenje(self, r, glavna, test):
+        def popis(imena, n=15):
+            redovi = [f"  • {i}" for i in imena[:n]]
+            if len(imena) > n:
+                redovi.append(f"  … i još {len(imena) - n}")
+            return "\n".join(redovi)
+
+        dijelovi = []
+        if r["lokalne"]:
+            dijelovi.append(f"Lokalne grane (mergane u {glavna}, nema ih na GitHubu):\n"
+                            + popis(r["lokalne"]))
+        if r["kopije"]:
+            dijelovi.append("Testne kopije obrisanih grana (.grane):\n" + popis(r["kopije"]))
+        ostaju = [f"{i} — {razlog}" for i, razlog in r["preskocene"]]
+        ostaju += [f"{i} — testna kopija ima lokalne izmjene" for i in r["kopije_preskocene"]]
+        napomena = ("\n\nOstaju (ne brišu se):\n" + popis(ostaju)) if ostaju else ""
+
+        if not dijelovi:
+            self.status_var.set("Nema starih grana za čišćenje.")
+            messagebox.showinfo("Počisti grane",
+                                "Nema ništa za počistiti — sve lokalne grane su "
+                                "aktualne." + napomena)
+            return
+        if not messagebox.askyesno(
+            "Počisti grane",
+            "Obrisat će se SAMO na ovom računalu (GitHub se ne dira), i samo ono "
+            "čiji je sav rad već u glavnoj grani:\n\n"
+            + "\n\n".join(dijelovi) + napomena + "\n\nObrisati?",
+        ):
+            self.status_var.set("Čišćenje grana otkazano.")
+            return
+        if not self._zauzmi("Brišem stare grane…"):
+            return
+
+        def gotovo(rez, greska):
+            if greska:
+                self._oslobodi("Čišćenje grana nije uspjelo.")
+                messagebox.showerror("Počisti grane", str(greska))
+                return
+            n = len(rez["lokalne"]) + len(rez["kopije"])
+            self._oslobodi(f"Počišćeno: {len(rez['lokalne'])} grana, "
+                           f"{len(rez['kopije'])} testnih kopija.")
+            if rez["greske"]:
+                messagebox.showwarning(
+                    "Počisti grane",
+                    f"Obrisano: {n}. Nisu obrisane:\n\n"
+                    + "\n".join(f"  • {i}: {e}" for i, e in rez["greske"]),
+                )
+            self._provjeri_novosti(tiho=True)
+
+        lokalne = r["lokalne"]
+        self._u_pozadini(
+            lambda: lg.pocisti_grane(SCRIPT_DIR, glavna, lokalne, test), gotovo)
 
     # -- objava kolegama -----------------------------------------------------------
     def _objavi_kolegama(self):

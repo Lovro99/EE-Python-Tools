@@ -65,6 +65,11 @@ Claude napravi promjenu na grani  →  launcher javi „Nova grana za testiranje
   zasebne kopije (`.grane/`), a `master` ostaje netaknut. Narančasta traka
   podsjeća da si na testnoj grani. Kopije mergeanih/obrisanih grana brišu se
   same.
+- **🧹 Počisti grane:** briše **samo na tvom računalu** lokalne grane koje više
+  nisu na GitHubu, a sav im je rad već u `master` (obični i squash merge), te
+  testne kopije obrisanih grana. Prije brisanja pokaže popis i pita. Grane s
+  commitima kojih nema u `master` i kopije s lokalnim izmjenama ostaju.
+  GitHub se ne dira.
 - **Paketi:** kad se `requirements.txt` promijeni, launcher sam doinstalira
   pakete u venv.
 - **Objavi kolegama** (= `deploy.ps1`): na share uvijek ide `origin/master` s

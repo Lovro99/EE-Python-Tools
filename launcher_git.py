@@ -185,9 +185,10 @@ def osiguraj_kopiju(repo, grana):
     return put, stari
 
 
-def ocisti_kopije(repo, postojece_grane):
+def ocisti_kopije(repo, postojece_grane, samo_popis=False):
     """Obrise testne kopije grana kojih vise nema na GitHubu (npr. nakon
-    merge-a). Kopije s lokalnim izmjenama ostavlja. Vrati popis obrisanih."""
+    merge-a). Kopije s lokalnim izmjenama ostavlja. Vrati popis obrisanih
+    (uz samo_popis=True nista ne brise, samo vrati sto bi obrisao)."""
     mapa = _ucitaj_mapu(repo)
     obrisane = []
     for kljuc, grana in list(mapa.items()):
@@ -197,12 +198,17 @@ def ocisti_kopije(repo, postojece_grane):
         try:
             if os.path.isdir(put) and lokalne_promjene(put):
                 continue
-            if os.path.isdir(put):
+            if os.path.isdir(put) and not samo_popis:
                 git(["worktree", "remove", "--force", put], repo)
         except GitGreska:
             continue
+        if samo_popis:
+            obrisane.append(grana)
+            continue
         del mapa[kljuc]
         obrisane.append(grana)
+    if samo_popis:
+        return obrisane
     if obrisane:
         _spremi_mapu(repo, mapa)
         try:
@@ -210,6 +216,118 @@ def ocisti_kopije(repo, postojece_grane):
         except GitGreska:
             pass
     return obrisane
+
+
+def kopije_s_izmjenama(repo, postojece_grane):
+    """Testne kopije obrisanih grana koje se NE brisu jer imaju lokalne izmjene."""
+    ostaju = []
+    for kljuc, grana in _ucitaj_mapu(repo).items():
+        put = os.path.join(repo, GRANE_DIR, kljuc)
+        if grana in postojece_grane or not os.path.isdir(put):
+            continue
+        try:
+            if lokalne_promjene(put):
+                ostaju.append(grana)
+        except GitGreska:
+            ostaju.append(grana)
+    return ostaju
+
+
+# -- ciscenje starih lokalnih grana ------------------------------------------------
+def _je_mergana(repo, grana, cilj):
+    """True ako je sav rad s `grana` vec u `cilj`: obican merge / fast-forward,
+    ili squash-merge (GitHub "Squash and merge" pravi novi commit, pa grana
+    nije predak cilja - provjerava se je li isti skupni patch vec u cilju)."""
+    r = subprocess.run(["git", "merge-base", "--is-ancestor", grana, cilj], cwd=repo,
+                       capture_output=True, creationflags=_bez_prozora())
+    if r.returncode == 0:
+        return True
+    try:
+        baza = git(["merge-base", cilj, grana], repo)
+        if not baza:
+            return False
+        # jedan "squash" commit sa svim promjenama grane, pa `git cherry`:
+        # '-' = ekvivalentan patch vec postoji u cilju
+        squash = git(["commit-tree", f"{grana}^{{tree}}", "-p", baza,
+                      "-m", "ee-alati provjera squash merge-a"], repo)
+        out = git(["cherry", cilj, squash], repo)
+        return out.startswith("-")
+    except GitGreska:
+        return False
+
+
+def grane_za_ciscenje(repo, glavna, aktivna_test=None):
+    """Sto bi "Pocisti grane" obrisalo - NISTA ne mijenja (osim fetch --prune).
+
+    Brise se samo LOKALNO, nikad na GitHubu:
+      - lokalne grane koje vise nisu na GitHubu (ili nikad nisu bile) a sav
+        im je rad vec u origin/<glavna>; trenutna i glavna grana se ne diraju
+      - testne kopije (.grane/) grana kojih vise nema na GitHubu
+    Vrati dict(lokalne, preskocene, kopije, kopije_preskocene), gdje je
+    preskocene lista (grana, razlog)."""
+    fetch(repo)
+    cilj = f"origin/{glavna}"
+    udaljene = {g["ime"] for g in udaljene_grane(repo)}
+    trenutna = trenutna_grana(repo)
+    # grane zauzete u nekom worktreeu git ne da obrisati
+    zauzete = set()
+    for l in git(["worktree", "list", "--porcelain"], repo).splitlines():
+        if l.startswith("branch refs/heads/"):
+            zauzete.add(l[len("branch refs/heads/"):])
+
+    out = git(["for-each-ref", "refs/heads",
+               "--format=%(refname:short)%00%(upstream:short)"], repo)
+    lokalne, preskocene = [], []
+    for l in out.splitlines():
+        ime, up = l.split("\x00", 1)
+        if ime in (glavna, trenutna):
+            continue
+        if up.startswith("origin/") and up[len("origin/"):] in udaljene:
+            continue  # grana jos postoji na GitHubu - ostavi
+        if ime in zauzete:
+            preskocene.append((ime, "otvorena u drugoj mapi (worktree)"))
+        elif _je_mergana(repo, ime, cilj):
+            lokalne.append(ime)
+        else:
+            preskocene.append((ime, f"ima commite kojih nema u {glavna}"))
+
+    postojece = udaljene | {glavna}
+    if aktivna_test:
+        postojece.add(aktivna_test)  # kopiju s koje se trenutno radi ne diraj
+    return {
+        "lokalne": lokalne,
+        "preskocene": preskocene,
+        "kopije": ocisti_kopije(repo, postojece, samo_popis=True),
+        "kopije_preskocene": kopije_s_izmjenama(repo, postojece),
+    }
+
+
+def pocisti_grane(repo, glavna, lokalne, aktivna_test=None):
+    """Obrise navedene lokalne grane (samo one koje i dalje prolaze provjeru
+    iz grane_za_ciscenje) i testne kopije obrisanih grana. Vrati
+    dict(lokalne, kopije, greske)."""
+    sada = grane_za_ciscenje(repo, glavna, aktivna_test)
+    dozvoljene = set(sada["lokalne"])
+    obrisane, greske = [], []
+    for ime in lokalne:
+        if ime not in dozvoljene:
+            greske.append((ime, "u međuvremenu se promijenila — preskočeno"))
+            continue
+        try:
+            # -D jer -d gleda samo HEAD/upstream; mergeanost je provjerena iznad
+            git(["branch", "-D", ime], repo)
+            obrisane.append(ime)
+        except GitGreska as e:
+            greske.append((ime, str(e)))
+    postojece = {g["ime"] for g in udaljene_grane(repo)} | {glavna}
+    if aktivna_test:
+        postojece.add(aktivna_test)  # kopiju s koje se trenutno radi ne diraj
+    kopije = ocisti_kopije(repo, postojece)
+    try:
+        git(["worktree", "prune"], repo)
+    except GitGreska:
+        pass
+    return {"lokalne": obrisane, "kopije": kopije, "greske": greske}
 
 
 # -- verzije alata --------------------------------------------------------------
